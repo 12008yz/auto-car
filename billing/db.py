@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS wallets (
     daily_ask INTEGER NOT NULL DEFAULT 0,
     daily_summary INTEGER NOT NULL DEFAULT 0,
     daily_card INTEGER NOT NULL DEFAULT 0,
+    daily_image INTEGER NOT NULL DEFAULT 0,
     daily_write INTEGER NOT NULL DEFAULT 0,
     daily_edit INTEGER NOT NULL DEFAULT 0,
     daily_date TEXT NOT NULL
@@ -68,6 +69,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
     ask INTEGER NOT NULL DEFAULT 0,
     summary INTEGER NOT NULL DEFAULT 0,
     card INTEGER NOT NULL DEFAULT 0,
+    image INTEGER NOT NULL DEFAULT 0,
     "write" INTEGER NOT NULL DEFAULT 0,
     edit INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (telegram_id, day)
@@ -98,5 +100,14 @@ def init_db() -> None:
         if "daily_edit" not in cols:
             conn.execute(
                 "ALTER TABLE wallets ADD COLUMN daily_edit INTEGER NOT NULL DEFAULT 0"
+            )
+        if "daily_image" not in cols:
+            conn.execute(
+                "ALTER TABLE wallets ADD COLUMN daily_image INTEGER NOT NULL DEFAULT 0"
+            )
+        usage_cols = {row[1] for row in conn.execute("PRAGMA table_info(usage_daily)")}
+        if "image" not in usage_cols:
+            conn.execute(
+                "ALTER TABLE usage_daily ADD COLUMN image INTEGER NOT NULL DEFAULT 0"
             )
         conn.commit()

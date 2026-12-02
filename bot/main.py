@@ -102,6 +102,10 @@ async def _run() -> None:
     bot = Bot(token=TELEGRAM_BOT_TOKEN, session=session) if session else Bot(
         token=TELEGRAM_BOT_TOKEN
     )
+    if runner is not None:
+        # Same Application instance serves /billing/unitpay; pay handler DMs via this bot.
+        runner.app["bot"] = bot
+        log.info("UnitPay notify: bot attached to billing HTTP app.")
     try:
         await bot.set_my_commands(ui.BOT_COMMANDS)
     except Exception as exc:

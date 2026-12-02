@@ -1,15 +1,96 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+from typing import Any
+
 from aiohttp import web
 
 import config
-from billing.service import get_order, grant_order
+from billing.service import _credits_ru, get_balance, get_order, grant_order
+from billing.skus import Sku, get_sku
 from billing.unitpay import (
     UNITPAY_IPS,
     error_response,
     success_response,
     verify_handler_signature,
 )
+
+log = logging.getLogger(__name__)
+
+
+def _resolve_sku(result: dict[str, Any]) -> Sku | None:
+    sku = result.get("sku")
+    if isinstance(sku, Sku):
+        return sku
+    order = result.get("order") or {}
+    sku_id = order.get("sku")
+    if not sku_id:
+        return None
+    try:
+        return get_sku(str(sku_id))
+    except Exception:
+        return None
+
+
+def _payment_ok_text(
+    *,
+    telegram_id: int,
+    sku: Sku | None,
+    language_code: str | None = None,
+) -> str:
+    info = get_balance(telegram_id, language_code)
+    ru = (language_code or "").lower().startswith("ru") or info.rail == "unitpay"
+    if ru:
+        lines = ["Оплата прошла."]
+        if sku is not None:
+            if sku.credits > 0:
+                lines.append(f"Начислено: <b>{_credits_ru(sku.credits)}</b>.")
+            if sku.days > 0:
+                lines.append(f"Pro на <b>{sku.days}</b> дн.")
+        lines.append(f"Кредиты сейчас: <b>{info.credits}</b>.")
+        lines.append("Баланс: /balance")
+        return "\n".join(lines)
+    lines = ["Payment successful."]
+    if sku is not None:
+        if sku.credits > 0:
+            lines.append(f"Added: <b>{sku.credits}</b> credits.")
+        if sku.days > 0:
+            lines.append(f"Pro for <b>{sku.days}</b> days.")
+    lines.append(f"Credits now: <b>{info.credits}</b>.")
+    lines.append("Balance: /balance")
+    return "\n".join(lines)
+
+
+async def _notify_unitpay_paid(request: web.Request, result: dict[str, Any]) -> None:
+    """DM the payer after a fresh UnitPay grant. Safe to call in background."""
+    if result.get("duplicate"):
+        return
+    bot = request.app.get("bot")
+    order = result.get("order")
+    if not order:
+        return
+    if bot is None:
+        log.warning(
+            "UnitPay paid, but bot is not attached to billing app — skip notify for order %s",
+            order.get("order_id"),
+        )
+        return
+    telegram_id = int(order["telegram_id"])
+    sku = _resolve_sku(result)
+    text = _payment_ok_text(telegram_id=telegram_id, sku=sku)
+    try:
+        await bot.send_message(telegram_id, text, parse_mode="HTML")
+    except Exception:
+        log.exception("Failed to notify telegram_id=%s about UnitPay payment", telegram_id)
+
+
+def _schedule_unitpay_notify(request: web.Request, result: dict[str, Any]) -> None:
+    """Do not block UnitPay's pay response on Telegram latency."""
+    try:
+        asyncio.get_running_loop().create_task(_notify_unitpay_paid(request, result))
+    except RuntimeError:
+        log.exception("Cannot schedule UnitPay notify — no running loop")
 
 
 def _client_ip(request: web.Request) -> str:
@@ -134,6 +215,7 @@ async def unitpay_handler(request: web.Request) -> web.Response:
                 text=error_response(str(result.get("error") or "grant failed")),
                 content_type="application/json",
             )
+        _schedule_unitpay_notify(request, result)
         return web.Response(
             text=success_response("Pay OK"),
             content_type="application/json",

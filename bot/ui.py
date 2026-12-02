@@ -13,7 +13,8 @@ from aiogram.types import (
 import config
 
 # Подписи нижней клавиатуры (должны совпадать с обработчиками)
-BTN_CARD = "Карточка"
+BTN_IMAGES = "Изображения"
+BTN_CARD = "Карточка"  # совместимость со старыми клавиатурами / текстами
 BTN_DOCS = "Документы"
 BTN_IP_NPD = "Открыть ИП"
 BTN_BALANCE = "Баланс"
@@ -22,6 +23,7 @@ BTN_HELP = "Помощь"
 BTN_CLEAR = "Очистить"
 
 REPLY_BUTTONS = {
+    BTN_IMAGES,
     BTN_CARD,
     BTN_DOCS,
     BTN_IP_NPD,
@@ -33,6 +35,7 @@ REPLY_BUTTONS = {
 
 BOT_COMMANDS = [
     BotCommand(command="start", description="Открыть главное меню"),
+    BotCommand(command="images", description="Изображения: карточка, генерация, правка"),
     BotCommand(command="card", description="Собрать карточку WB / Ozon"),
     BotCommand(command="files", description="Мои загруженные файлы"),
     BotCommand(command="summary", description="Краткое содержание файла"),
@@ -49,14 +52,14 @@ BOT_COMMANDS = [
 def main_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=BTN_CARD), KeyboardButton(text=BTN_DOCS)],
+            [KeyboardButton(text=BTN_IMAGES), KeyboardButton(text=BTN_DOCS)],
             [KeyboardButton(text=BTN_IP_NPD)],
             [KeyboardButton(text=BTN_BALANCE), KeyboardButton(text=BTN_PLANS)],
             [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_CLEAR)],
         ],
         resize_keyboard=True,
         is_persistent=True,
-        input_field_placeholder="Файл, вопрос, бланк, реферат или карточка…",
+        input_field_placeholder="Фото, нарисуй…, файл или просто напиши…",
     )
 
 
@@ -64,7 +67,7 @@ def home_inline() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Сделать карточку", callback_data="menu:card"),
+                InlineKeyboardButton(text="Изображения", callback_data="menu:images"),
                 InlineKeyboardButton(text="Документы", callback_data="menu:docs"),
             ],
             [
@@ -82,10 +85,109 @@ def home_inline() -> InlineKeyboardMarkup:
     )
 
 
+def images_hub_inline() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Карточка WB/Ozon", callback_data="menu:card"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Сгенерировать", callback_data="menu:img_generate"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Исправить фото", callback_data="menu:img_edit"
+                )
+            ],
+            [InlineKeyboardButton(text="« В меню", callback_data="menu:home")],
+        ]
+    )
+
+
+def images_hub_text() -> str:
+    return (
+        "<b>Изображения</b>\n\n"
+        "Что нужно?\n"
+        "• <b>Карточка WB/Ozon</b> — 3 слайда для маркетплейса\n"
+        "• <b>Сгенерировать</b> — нарисовать по описанию; потом можно править в этом же чате\n"
+        "• <b>Исправить фото</b> — пришлите фото и напишите, что изменить\n\n"
+        "Можно просто написать «нарисуй…» или прислать фото — подскажу."
+    )
+
+
+def image_generate_prompt_text() -> str:
+    return (
+        "<b>Генерация картинки</b>\n\n"
+        "Опишите, что нарисовать — пришлю одно изображение.\n"
+        "Дальше в этом же чате можно писать правки: "
+        "«сделай ярче», «убери текст», «добавь кота».\n\n"
+        "Новый сюжет с нуля: «заново» или «нарисуй другое…».\n"
+        "Выход: «В меню» / Очистить / другой раздел."
+    )
+
+
+def image_edit_prompt_text() -> str:
+    return (
+        "<b>Исправление фото</b>\n\n"
+        "Пришлите фото и подпись, что изменить "
+        "(или фото, а следом текст).\n"
+        "Потом можно продолжать править ту же картинку в этом чате."
+    )
+
+
+def image_choose_photo_inline() -> InlineKeyboardMarkup:
+    """Фото без режима — спросить назначение."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Карточка товара", callback_data="menu:photo_as_card"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Исправить / переделать", callback_data="menu:photo_as_edit"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Просто картинка", callback_data="menu:photo_as_generate"
+                )
+            ],
+            [InlineKeyboardButton(text="« В меню", callback_data="menu:home")],
+        ]
+    )
+
+
+def image_session_inline() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Новая картинка", callback_data="menu:img_generate"
+                ),
+                InlineKeyboardButton(
+                    text="« К изображениям", callback_data="menu:images"
+                ),
+            ],
+            [InlineKeyboardButton(text="« В меню", callback_data="menu:home")],
+        ]
+    )
+
+
 def card_inline() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="Пример описания", callback_data="menu:card_example")],
+            [
+                InlineKeyboardButton(
+                    text="« К изображениям", callback_data="menu:images"
+                )
+            ],
             [InlineKeyboardButton(text="« В меню", callback_data="menu:home")],
         ]
     )
@@ -276,7 +378,7 @@ def ip_npd_keyboard(step_id: str) -> InlineKeyboardMarkup:
                     text="Документы", callback_data="menu:docs"
                 ),
                 InlineKeyboardButton(
-                    text="Карточка", callback_data="menu:card"
+                    text="Изображения", callback_data="menu:images"
                 ),
             ]
         )
@@ -343,7 +445,7 @@ def soft_landing_keyboard(*, has_files: bool) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="Документы", callback_data="menu:docs"),
-                InlineKeyboardButton(text="Карточка", callback_data="menu:card"),
+                InlineKeyboardButton(text="Изображения", callback_data="menu:images"),
             ],
             [
                 InlineKeyboardButton(
@@ -446,17 +548,12 @@ def clear_prompt_text() -> str:
 
 
 def welcome_text(name: str | None = None) -> str:
-    greet = f"Привет, {escape(name)}!" if name else "Привет!"
+    # name оставляем в сигнатуре для совместимости вызовов
+    _ = name
     return (
-        f"<b>My AI Assistant</b>\n"
-        f"{greet}\n\n"
-        "Карточки для <b>Wildberries</b> и <b>Ozon</b> "
-        "и умная работа с документами — в одном чате.\n\n"
-        "<b>Быстрый старт</b>\n"
-        "1. «Карточка» — фото, видео или описание товара\n"
-        "2. «Документы» — разобрать файл, поправить Word или создать новый\n"
-        f"3. «{BTN_IP_NPD}» — мастер открытия ИП\n\n"
-        "Меню — кнопки под этим сообщением и внизу экрана."
+        "Привет! Чем займёмся — нарисуем что-нибудь, "
+        "соберём карточку для WB/Ozon или разберём документ? "
+        "Или просто поболтать 😊"
     )
 
 
@@ -473,8 +570,14 @@ def help_text() -> str:
         )
     return (
         "<b>Как пользоваться</b>\n\n"
-        "<b>Карточка товара</b>\n"
-        "Кнопка «Карточка» или /card — фото/видео/описание → 3 слайда\n\n"
+        "<b>Изображения</b>\n"
+        "Кнопка «Изображения» или /images:\n"
+        "• карточка WB/Ozon — фото/видео/описание → 3 слайда (/card)\n"
+        "• сгенерировать — описание → картинка, правки в том же чате\n"
+        "• исправить фото — фото + что изменить, тоже с итерациями\n\n"
+        "<b>Чат</b>\n"
+        "Можно просто поболтать — отвечу дружелюбно. "
+        "5 бесплатных сообщений в день (общий лимит с вопросами по файлу).\n\n"
         "<b>Документы</b>\n"
         "• вопрос / содержание / факты / риски договора\n"
         "• сравнить 2 файла · что не заполнено\n"

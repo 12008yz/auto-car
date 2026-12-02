@@ -75,11 +75,13 @@ class BalanceInfo:
     daily_ask: int
     daily_summary: int
     daily_card: int
+    daily_image: int
     daily_write: int
     daily_edit: int
     daily_ask_limit: int
     daily_summary_limit: int
     daily_card_limit: int
+    daily_image_limit: int
     daily_write_limit: int
     daily_edit_limit: int
     is_pro: bool
@@ -102,8 +104,8 @@ def ensure_user(telegram_id: int, language_code: str | None = None) -> Rail:
             )
             conn.execute(
                 "INSERT INTO wallets (telegram_id, credits_balance, daily_ask, daily_summary, "
-                "daily_card, daily_write, daily_edit, daily_date) "
-                "VALUES (?, 0, 0, 0, 0, 0, 0, ?)",
+                "daily_card, daily_image, daily_write, daily_edit, daily_date) "
+                "VALUES (?, 0, 0, 0, 0, 0, 0, 0, ?)",
                 (telegram_id, today),
             )
             conn.execute(
@@ -149,7 +151,8 @@ def _reset_daily_if_needed(conn, telegram_id: int) -> None:
     if row["daily_date"] != today:
         conn.execute(
             "UPDATE wallets SET daily_ask = 0, daily_summary = 0, daily_card = 0, "
-            "daily_write = 0, daily_edit = 0, daily_date = ? WHERE telegram_id = ?",
+            "daily_image = 0, daily_write = 0, daily_edit = 0, daily_date = ? "
+            "WHERE telegram_id = ?",
             (today, telegram_id),
         )
 
@@ -179,8 +182,8 @@ def get_balance(telegram_id: int, language_code: str | None = None) -> BalanceIn
             (telegram_id,),
         ).fetchone()
         wallet = conn.execute(
-            "SELECT credits_balance, daily_ask, daily_summary, daily_card, daily_write, "
-            "daily_edit FROM wallets WHERE telegram_id = ?",
+            "SELECT credits_balance, daily_ask, daily_summary, daily_card, daily_image, "
+            "daily_write, daily_edit FROM wallets WHERE telegram_id = ?",
             (telegram_id,),
         ).fetchone()
         sub = conn.execute(
@@ -197,11 +200,13 @@ def get_balance(telegram_id: int, language_code: str | None = None) -> BalanceIn
             daily_ask=int(wallet["daily_ask"] if wallet else 0),
             daily_summary=int(wallet["daily_summary"] if wallet else 0),
             daily_card=int(wallet["daily_card"] if wallet else 0),
+            daily_image=int(wallet["daily_image"] if wallet else 0),
             daily_write=int(wallet["daily_write"] if wallet else 0),
             daily_edit=int(wallet["daily_edit"] if wallet else 0),
             daily_ask_limit=FREE_DAILY["ask"],
             daily_summary_limit=FREE_DAILY["ask"],  # общий бакет с ask
             daily_card_limit=FREE_DAILY["card"],
+            daily_image_limit=FREE_DAILY["image"],
             daily_write_limit=FREE_DAILY["write"],
             daily_edit_limit=FREE_DAILY["edit"],
             is_pro=is_pro,
@@ -214,6 +219,7 @@ def _daily_column(action: Action) -> str:
         return "daily_ask"
     return {
         "card": "daily_card",
+        "image": "daily_image",
         "write": "daily_write",
         "edit": "daily_edit",
     }[action]
@@ -243,6 +249,7 @@ _USAGE_COL: dict[Action, str] = {
     "ask": "ask",
     "summary": "summary",
     "card": "card",
+    "image": "image",
     "write": '"write"',
     "edit": "edit",
 }
@@ -545,12 +552,15 @@ class ActionCounts:
     ask: int = 0
     summary: int = 0
     card: int = 0
+    image: int = 0
     write: int = 0
     edit: int = 0
 
     @property
     def total(self) -> int:
-        return self.ask + self.summary + self.card + self.write + self.edit
+        return (
+            self.ask + self.summary + self.card + self.image + self.write + self.edit
+        )
 
 
 @dataclass
@@ -579,10 +589,12 @@ class AdminStats:
 def _counts_from_row(row: Any) -> ActionCounts:
     if row is None:
         return ActionCounts()
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
     return ActionCounts(
         ask=int(row["ask"] or 0),
         summary=int(row["summary"] or 0),
         card=int(row["card"] or 0),
+        image=int(row["image"] or 0) if "image" in keys else 0,
         write=int(row["write"] or 0),
         edit=int(row["edit"] or 0),
     )
@@ -603,8 +615,8 @@ def _period_stats(
 
     sums = conn.execute(
         "SELECT COALESCE(SUM(ask),0) AS ask, COALESCE(SUM(summary),0) AS summary, "
-        'COALESCE(SUM(card),0) AS card, COALESCE(SUM("write"),0) AS "write", '
-        "COALESCE(SUM(edit),0) AS edit "
+        "COALESCE(SUM(card),0) AS card, COALESCE(SUM(image),0) AS image, "
+        'COALESCE(SUM("write"),0) AS "write", COALESCE(SUM(edit),0) AS edit '
         f"FROM usage_daily{clause}",
         params,
     ).fetchone()
@@ -614,8 +626,8 @@ def _period_stats(
         "SELECT COUNT(*) AS n FROM ("
         "SELECT telegram_id FROM usage_daily"
         f"{clause} "
-        'GROUP BY telegram_id '
-        'HAVING SUM(ask+summary+card+"write"+edit) > 0'
+        "GROUP BY telegram_id "
+        'HAVING SUM(ask+summary+card+image+"write"+edit) > 0'
         ")",
         params,
     ).fetchone()
@@ -624,8 +636,8 @@ def _period_stats(
     top_rows = conn.execute(
         "SELECT telegram_id, "
         "SUM(ask) AS ask, SUM(summary) AS summary, SUM(card) AS card, "
-        'SUM("write") AS "write", SUM(edit) AS edit, '
-        'SUM(ask+summary+card+"write"+edit) AS total '
+        'SUM(image) AS image, SUM("write") AS "write", SUM(edit) AS edit, '
+        'SUM(ask+summary+card+image+"write"+edit) AS total '
         f"FROM usage_daily{clause} "
         "GROUP BY telegram_id "
         "HAVING total > 0 "
@@ -681,6 +693,8 @@ def _fmt_actions(c: ActionCounts) -> str:
         parts.append(f"summary:{c.summary}")
     if c.card:
         parts.append(f"card:{c.card}")
+    if c.image:
+        parts.append(f"image:{c.image}")
     if c.write:
         parts.append(f"write:{c.write}")
     if c.edit:

@@ -270,6 +270,182 @@ def _as_png(image_bytes: bytes) -> bytes:
     return buf.getvalue()
 
 
+def generate_or_edit_image(
+    prompt: str,
+    reference_image: bytes | None = None,
+) -> bytes:
+    """Свободная генерация или правка картинки (не маркетплейс)."""
+    client = get_image_client()
+    text = (prompt or "").strip() or "Create a high-quality image"
+    has_ref = bool(reference_image)
+    if has_ref:
+        instruction = (
+            "Edit the given image according to the user request. "
+            "Keep the overall subject identity unless asked to change it. "
+            "High quality, coherent result.\n"
+            f"User request: {text}"
+        )
+    else:
+        instruction = (
+            "Create a high-quality image for this request. "
+            "Match the description carefully.\n"
+            f"User request: {text}"
+        )
+
+    last_error: Exception | None = None
+    if has_ref and reference_image is not None:
+        try:
+            from io import BytesIO
+
+            png = _as_png(reference_image)
+            edit_attempts: list[dict[str, Any]] = [
+                {
+                    "model": IMAGE_MODEL,
+                    "prompt": instruction,
+                    "n": 1,
+                    "size": "1024x1024",
+                    "quality": "medium",
+                    "response_format": "b64_json",
+                    "output_format": "png",
+                    "input_fidelity": "high",
+                },
+                {
+                    "model": IMAGE_MODEL,
+                    "prompt": instruction,
+                    "n": 1,
+                    "size": "1024x1024",
+                    "response_format": "b64_json",
+                },
+            ]
+            for i, call in enumerate(edit_attempts, start=1):
+                try:
+                    buf = BytesIO(png)
+                    buf.name = "image.png"
+                    call = {**call, "image": buf}
+                    log.info("Free image edit attempt %s prompt=%r", i, text[:80])
+                    resp = client.images.edit(**call)
+                    if resp.data and getattr(resp.data[0], "b64_json", None):
+                        return base64.b64decode(resp.data[0].b64_json)
+                    last_error = RuntimeError("Модель не вернула b64_json (edit)")
+                except Exception as exc:
+                    last_error = exc
+                    log.warning("Free image edit attempt %s failed: %s", i, exc)
+            log.warning("Free image edit unavailable, falling back to generate")
+        except Exception as exc:
+            last_error = exc
+            log.warning("Free image edit prep failed: %s", exc)
+
+    attempts: list[dict[str, Any]] = [
+        {
+            "model": IMAGE_MODEL,
+            "prompt": instruction,
+            "n": 1,
+            "size": "1024x1024",
+            "quality": "medium",
+            "response_format": "b64_json",
+            "output_format": "png",
+        },
+        {
+            "model": IMAGE_MODEL,
+            "prompt": instruction,
+            "n": 1,
+            "size": "1024x1024",
+            "response_format": "b64_json",
+        },
+    ]
+    for i, kwargs in enumerate(attempts, start=1):
+        try:
+            log.info("Free image gen attempt %s prompt=%r", i, text[:80])
+            resp = client.images.generate(**kwargs)
+            if resp.data and getattr(resp.data[0], "b64_json", None):
+                return base64.b64decode(resp.data[0].b64_json)
+            last_error = RuntimeError("Модель не вернула b64_json")
+        except Exception as exc:
+            last_error = exc
+            log.warning("Free image gen attempt %s failed: %s", i, exc)
+    raise RuntimeError(f"Не удалось сгенерировать изображение: {last_error}") from last_error
+
+
+def chat_reply(user_text: str) -> str:
+    """Дружелюбный small-talk с лёгким юмором."""
+    system = (
+        "Ты дружелюбный ассистент Telegram-бота My AI Assistant. "
+        "Отвечай по-русски коротко и тепло, можно лёгкая шутка. "
+        "Если уместно — мягко напомни, что умеешь: изображения "
+        "(карточки Wildberries/Ozon, генерация и правка фото) и документы. "
+        "Не выдумывай юридические факты и не давай вредоносных советов."
+    )
+    return _chat(system, (user_text or "").strip() or "Привет", temperature=0.85)
+
+
+def looks_like_image_generate(text: str) -> bool:
+    raw = (text or "").strip().lower()
+    if not raw or len(raw) > 400:
+        return False
+    if looks_like_card(raw):
+        return False
+    keys = (
+        "нарисуй",
+        "нарисовать",
+        "сгенерируй",
+        "сгенерировать",
+        "создай картин",
+        "создай изображен",
+        "сделай картин",
+        "сделай изображен",
+        "generate image",
+        "draw me",
+        "draw a ",
+    )
+    return any(k in raw for k in keys)
+
+
+def looks_like_image_edit(text: str) -> bool:
+    raw = (text or "").strip().lower()
+    if not raw or len(raw) > 400:
+        return False
+    keys = (
+        "убери фон",
+        "удали фон",
+        "сделай ярче",
+        "сделай темнее",
+        "поправь фото",
+        "исправь фото",
+        "измени фото",
+        "переделай фото",
+        "отретушируй",
+        "ретушь",
+        "убери текст",
+        "добавь на фото",
+        "замени фон",
+        "размой фон",
+        "улучши фото",
+        "апскейл",
+    )
+    return any(k in raw for k in keys)
+
+
+def looks_like_new_image_request(text: str) -> bool:
+    """Сброс итерации: новая картинка с нуля."""
+    raw = (text or "").strip().lower()
+    if not raw:
+        return False
+    if raw in {"заново", "с нуля", "новая", "новое", "another", "new"}:
+        return True
+    return any(
+        k in raw
+        for k in (
+            "нарисуй другое",
+            "нарисуй заново",
+            "другая картинка",
+            "новую картинку",
+            "новое изображение",
+            "сгенерируй другое",
+            "заново нарисуй",
+        )
+    )
+
+
 def _format_hits(hits: list[Hit]) -> str:
     parts = []
     for i, hit in enumerate(hits, start=1):
@@ -1087,34 +1263,84 @@ def looks_like_chitchat(text: str) -> bool:
             "файл",
             "бланк",
             "карточк",
+            "нарисуй",
+            "сгенерируй",
             "проверь",
             "сравни",
         )
     ):
         return False
+    # Короткие ответы — только точное совпадение (иначе «ок» ловит «сколько»)
+    if lowered in {
+        "привет",
+        "хай",
+        "hello",
+        "hi",
+        "hi!",
+        "yo",
+        "здарова",
+        "салют",
+        "браток",
+        "спасибо",
+        "благодарю",
+        "ок",
+        "окей",
+        "okay",
+        "ok",
+        "круто",
+        "понятно",
+        "супер",
+        "ясно",
+        "ало",
+        "алло",
+        "эй",
+        "хеллоу",
+    }:
+        return True
+    if looks_like_bot_meta(raw):
+        return True
     greetings = (
         "привет",
         "здравствуй",
         "добрый день",
         "доброе утро",
         "добрый вечер",
-        "хай",
-        "hello",
-        "hi ",
-        "hi!",
-        "yo ",
-        "браток",
-        "здарова",
-        "салют",
         "как дела",
         "что умеешь",
         "кто ты",
+        "hello",
+        "hi!",
+        "браток",
+        "здарова",
+        "салют",
+        "спасибо",
+        "благодарю",
     )
     if any(g in lowered for g in greetings):
         return True
-    if lowered in {"привет", "хай", "hello", "hi", "здарова", "салют"}:
-        return True
     return False
+
+
+def looks_like_bot_meta(text: str) -> bool:
+    """Вопросы про возможности бота — не разбор файла."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 120:
+        return False
+    lowered = raw.lower()
+    keys = (
+        "что можешь",
+        "что ты можешь",
+        "что умеешь",
+        "что ты умеешь",
+        "что ты такое",
+        "расскажи о себе",
+        "как ты работаешь",
+        "для чего ты",
+        "зачем ты",
+        "какие функции",
+        "что ты делаешь",
+    )
+    return any(k in lowered for k in keys)
 
 
 def looks_like_short_gap_value(text: str) -> bool:

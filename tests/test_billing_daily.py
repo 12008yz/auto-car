@@ -134,7 +134,9 @@ class TestBillingDailyFree(unittest.TestCase):
 
         text = plans_text(True)
         self.assertIn("1 карточка", text)
+        self.assertIn("1 генерация", text)
         self.assertIn("5 вопросов", text)
+        self.assertIn("изображение — 2", text)
         self.assertIn("правка Word — 3", text)
         self.assertIn("за кредиты", text)
         self.assertIn("+200 кредитов", text)

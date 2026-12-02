@@ -42,6 +42,24 @@ ALLOWED_SUFFIXES = {
     ".csv",
 }
 
+# Служебные файлы в user_dir — не документы для RAG / /files
+INTERNAL_WORKSPACE_FILES = frozenset(
+    {
+        "card_style_count.txt",
+        "last_image.png",
+        "pending_photo.jpg",
+        "product.jpg",
+        "product_video.mp4",
+        "product_studio.png",
+        "product_studio_raw.png",
+    }
+)
+
+
+def is_internal_workspace_file(name: str | Path) -> bool:
+    raw = Path(name).name if not isinstance(name, str) else name
+    return raw.lower() in INTERNAL_WORKSPACE_FILES
+
 # Billing
 BILLING_DB_PATH = Path(
     os.getenv("BILLING_DB_PATH", str(ROOT / "data" / "billing.sqlite3"))

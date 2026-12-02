@@ -64,6 +64,8 @@ class UserSession:
     doc_task: DocTask | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     card_mode: bool = False
+    # hub | card | generate | edit | "" — раздел «Изображения»
+    image_mode: str = ""
     # Ожидание email для чека UnitPay (sku_id тарифа)
     pending_unitpay_sku: str | None = None
     # idle | awaiting_confirm | clarifying | awaiting_write | awaiting_pay_email
@@ -103,6 +105,37 @@ class UserSession:
         self.pending = None
         self.flow = "idle"
 
+    def set_image_mode(self, mode: str) -> None:
+        """Включить режим изображений; card_mode синхронизируется с mode==card."""
+        mode = (mode or "").strip().lower()
+        if mode not in {"hub", "card", "generate", "edit"}:
+            mode = ""
+        self.image_mode = mode
+        self.card_mode = mode == "card"
+
+    def clear_image_mode(self) -> None:
+        self.image_mode = ""
+        self.card_mode = False
+
+    def last_image_path(self, root: Path) -> Path:
+        return self.user_dir(root) / "last_image.png"
+
+    def has_last_image(self, root: Path) -> bool:
+        path = self.last_image_path(root)
+        return path.is_file() and path.stat().st_size > 0
+
+    def save_last_image(self, root: Path, data: bytes) -> Path:
+        path = self.last_image_path(root)
+        path.write_bytes(data)
+        return path
+
+    def read_last_image(self, root: Path) -> bytes | None:
+        path = self.last_image_path(root)
+        if not path.is_file():
+            return None
+        data = path.read_bytes()
+        return data or None
+
     def clear_dialog_modes(
         self,
         *,
@@ -117,7 +150,11 @@ class UserSession:
         self.pending_unitpay_sku = None
         self.last_op = ""
         if not keep_card_mode:
+            self.image_mode = ""
             self.card_mode = False
+        elif self.card_mode and self.image_mode != "card":
+            # Старые сессии могли держать только card_mode=True
+            self.image_mode = "card"
         if not keep_pending:
             self.pending = None
 
@@ -221,6 +258,7 @@ class UserSession:
         self.business_draft = None
         self.doc_task = None
         self.card_mode = False
+        self.image_mode = ""
         self.flow = "idle"
         self.last_op = ""
         self.awaiting_gap_fill = False
@@ -266,17 +304,31 @@ def get_session(user_id: int) -> UserSession:
                 load_dialog_payload,
                 rebuild_index_from_disk,
             )
-            from config import DATA_DIR
+            from config import DATA_DIR, INTERNAL_WORKSPACE_FILES
 
             payload = load_dialog_payload(user_id)
             if payload:
                 apply_payload(session, payload)
                 rebuild_index_from_disk(session, DATA_DIR)
+            # На случай уже загруженного в память индекса со служебными файлами
+            session.index.drop_files_by_names(set(INTERNAL_WORKSPACE_FILES))
+            if session.active_path and session.active_path.name.lower() in {
+                n.lower() for n in INTERNAL_WORKSPACE_FILES
+            }:
+                session.active_path = None
         except Exception:
             # БД недоступна — работаем только в памяти
             pass
         _sessions[user_id] = session
-    return _sessions[user_id]
+    else:
+        session = _sessions[user_id]
+        try:
+            from config import INTERNAL_WORKSPACE_FILES
+
+            session.index.drop_files_by_names(set(INTERNAL_WORKSPACE_FILES))
+        except Exception:
+            pass
+    return session
 
 
 def clear_user_workspace(user_id: int, data_root: Path) -> None:

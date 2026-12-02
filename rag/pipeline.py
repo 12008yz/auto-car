@@ -81,6 +81,16 @@ class DocumentIndex:
         self.files.append(IndexedFile(path=path, name=path.name, chunks=chunks))
         self._rebuild()
 
+    def drop_files_by_names(self, names: set[str]) -> int:
+        """Убрать файлы из индекса по имени (без удаления с диска)."""
+        lower = {n.lower() for n in names}
+        before = len(self.files)
+        self.files = [f for f in self.files if f.name.lower() not in lower]
+        removed = before - len(self.files)
+        if removed:
+            self._rebuild()
+        return removed
+
     def _rebuild(self) -> None:
         self._chunks = [c for f in self.files for c in f.chunks]
         if not self._chunks:

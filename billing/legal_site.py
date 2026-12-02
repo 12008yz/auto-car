@@ -155,9 +155,9 @@ async def page_home(_request: web.Request) -> web.Response:
     bot = escape(_bot_link())
     body = f"""
     <h1>{brand}</h1>
-    <p>Telegram-бот для работы с документами и карточками маркетплейсов:
+    <p>Telegram-бот для работы с документами и изображениями:
     вопросы по файлам, краткое содержание, создание и правка Word,
-    карточки товара WB/Ozon, гид «Открыть ИП».</p>
+    генерация и правка фото, карточки товара WB/Ozon, гид «Открыть ИП».</p>
     <p>
       <a class="btn" href="{bot}" target="_blank" rel="noopener">Открыть бота</a>
       <a class="btn" href="/order" style="margin-left:.4rem;background:#14532d">Оформить заказ</a>

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-Action = Literal["ask", "summary", "edit", "card", "write"]
+Action = Literal["ask", "summary", "edit", "card", "image", "write"]
 SkuId = Literal["pro_month", "credits_20", "credits_50"]
 Rail = Literal["unitpay", "stars"]
 
@@ -54,16 +54,19 @@ ACTION_COST: dict[Action, int] = {
     "summary": 2,
     "edit": 3,
     "card": 2,
+    "image": 2,
     "write": 3,
 }
 
 # Free daily caps (при BILLING_OPEN_ACCESS лимиты не применяются).
 # ask + summary делят один бакет daily_ask (лимит = FREE_DAILY["ask"]).
+# chitchat списывается как ask (5 бесплатных сообщений в день).
 FREE_DAILY: dict[Action, int] = {
     "ask": 5,
     "summary": 0,  # не отдельный free-cap; слот из ask
     "edit": 0,
     "card": 1,
+    "image": 1,
     "write": 1,
 }
 

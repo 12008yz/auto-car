@@ -16,13 +16,14 @@ def plans_text(lang_ru: bool = True) -> str:
             "",
             "<b>Бесплатно каждый день</b>",
             "• 1 карточка товара",
-            "• 5 вопросов по файлу (включая краткое содержание)",
+            "• 1 генерация / правка изображения",
+            "• 5 вопросов / сообщений в чате (включая краткое содержание)",
             "• 1 создание документа",
             "• правки Word — за кредиты",
             "",
             "<b>Сколько стоят действия</b> (в кредитах)",
-            "вопрос — 1 · содержание — 2 · карточка — 2 · "
-            "создать документ — 3 · правка Word — 3",
+            "чат/вопрос — 1 · содержание — 2 · карточка — 2 · "
+            "изображение — 2 · создать документ — 3 · правка Word — 3",
             "",
             "<b>Pro</b> на 30 дней — сразу +200 кредитов.",
             "Бесплатные попытки на день те же. Кредиты нужны для правок Word "
@@ -50,13 +51,14 @@ def plans_text(lang_ru: bool = True) -> str:
         "",
         "<b>Free every day</b>",
         "• 1 product card",
-        "• 5 file questions (including a short summary)",
+        "• 1 image generate / edit",
+        "• 5 questions / chat messages (including a short summary)",
         "• 1 document create",
         "• Word edits — use credits",
         "",
         "<b>What actions cost</b> (credits)",
-        "question — 1 · summary — 2 · card — 2 · "
-        "create document — 3 · Word edit — 3",
+        "chat/question — 1 · summary — 2 · card — 2 · "
+        "image — 2 · create document — 3 · Word edit — 3",
         "",
         "<b>Pro</b> for 30 days — +200 credits upfront.",
         "Daily free attempts stay the same. Credits cover Word edits "
@@ -93,7 +95,8 @@ def balance_text(telegram_id: int, language_code: str | None = None) -> str:
             lines.append("<b>Тестовый режим</b> — пока всё бесплатно, лимиты не мешают.")
             lines.append(
                 f"Сегодня использовано: карточка {info.daily_card} · "
-                f"вопросы {info.daily_ask} · "
+                f"изображения {info.daily_image} · "
+                f"чат/вопросы {info.daily_ask} · "
                 f"создание {info.daily_write} · "
                 f"правки {info.daily_edit}"
             )
@@ -102,7 +105,8 @@ def balance_text(telegram_id: int, language_code: str | None = None) -> str:
             lines.append("<b>Бесплатно сегодня</b> (использовано / лимит)")
             lines.append(
                 f"карточка {info.daily_card}/{info.daily_card_limit} · "
-                f"вопросы {info.daily_ask}/{info.daily_ask_limit} · "
+                f"изображения {info.daily_image}/{info.daily_image_limit} · "
+                f"чат/вопросы {info.daily_ask}/{info.daily_ask_limit} · "
                 f"создание {info.daily_write}/{info.daily_write_limit}"
             )
             lines.append(
@@ -124,7 +128,8 @@ def balance_text(telegram_id: int, language_code: str | None = None) -> str:
         lines.append("<b>Test mode</b> — everything is free for now; limits don’t block.")
         lines.append(
             f"Used today: card {info.daily_card} · "
-            f"questions {info.daily_ask} · "
+            f"images {info.daily_image} · "
+            f"chat/questions {info.daily_ask} · "
             f"create {info.daily_write} · "
             f"edits {info.daily_edit}"
         )
@@ -133,7 +138,8 @@ def balance_text(telegram_id: int, language_code: str | None = None) -> str:
         lines.append("<b>Free today</b> (used / limit)")
         lines.append(
             f"card {info.daily_card}/{info.daily_card_limit} · "
-            f"questions {info.daily_ask}/{info.daily_ask_limit} · "
+            f"images {info.daily_image}/{info.daily_image_limit} · "
+            f"chat/questions {info.daily_ask}/{info.daily_ask_limit} · "
             f"create {info.daily_write}/{info.daily_write_limit}"
         )
         lines.append(

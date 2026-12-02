@@ -44,7 +44,15 @@ from card.styles import (
     peek_variant,
     scene_for_product,
 )
-from config import ALLOWED_SUFFIXES, DATA_DIR, IMAGE_SUFFIXES, MAX_FILE_BYTES, TELEGRAM_MAX_LEN
+from config import (
+    ALLOWED_SUFFIXES,
+    DATA_DIR,
+    IMAGE_SUFFIXES,
+    INTERNAL_WORKSPACE_FILES,
+    MAX_FILE_BYTES,
+    TELEGRAM_MAX_LEN,
+    is_internal_workspace_file,
+)
 from docs.loaders import load_document
 from docs.business_types import (
     KIND_LABELS_RU,
@@ -84,19 +92,25 @@ from llm.business_extract import extract_business_fields, merge_extracted_fields
 from llm.client import (
     analyze_contract_risks,
     ask_document,
+    chat_reply,
     check_document_gaps,
     classify_document_intent,
     compare_documents,
     extract_key_facts,
     format_by_sample,
     generate_document,
+    generate_or_edit_image,
     generate_product_photo,
     has_strong_create,
     looks_like_apply_pending,
+    looks_like_bot_meta,
     looks_like_card,
     looks_like_chitchat,
     looks_like_edit,
     looks_like_fill_data,
+    looks_like_image_edit,
+    looks_like_image_generate,
+    looks_like_new_image_request,
     looks_like_reverse_words,
     looks_like_tone,
     make_product_card,
@@ -407,6 +421,8 @@ def _describe_plan(pending: PendingEdit) -> str:
 
 
 def _ingest_path(session: UserSession, path: Path) -> int:
+    if is_internal_workspace_file(path.name):
+        return 0
     blocks = load_document(path)
     chunks = chunk_blocks(blocks, source=path.name)
     session.index.add_file(path, chunks)
@@ -419,7 +435,7 @@ def _ingest_path(session: UserSession, path: Path) -> int:
 
 
 async def _require_files(message: Message, session: UserSession) -> bool:
-    if session.index.files:
+    if _has_user_docs(session):
         return True
     await _soft_landing(
         message,
@@ -438,7 +454,7 @@ async def _soft_landing(
     remember_prompt: str = "",
 ) -> None:
     """Мягкий выход без тупика: объяснение + кнопки выбора."""
-    has_files = bool(session.index.files)
+    has_files = _has_user_docs(session)
     prompt = (remember_prompt or message.text or "").strip()
     if prompt:
         session.pending_clarify = PendingClarify(
@@ -502,11 +518,145 @@ def _refund(
     refund_consume(actor.id, charge, action)
 
 
+def _pending_photo_path(session: UserSession) -> Path:
+    return session.user_dir(DATA_DIR) / "pending_photo.jpg"
+
+
+def _purge_internal_docs(session: UserSession) -> None:
+    """Убрать служебные файлы (card_style_count и т.п.) из RAG-индекса."""
+    session.index.drop_files_by_names(set(INTERNAL_WORKSPACE_FILES))
+    if session.active_path and is_internal_workspace_file(session.active_path.name):
+        session.active_path = None
+
+
+def _has_user_docs(session: UserSession) -> bool:
+    _purge_internal_docs(session)
+    return any(
+        not is_internal_workspace_file(f.name) for f in session.index.files
+    )
+
+
+async def _enter_images_hub(message: Message, session: UserSession) -> None:
+    session.clear_dialog_modes()
+    session.set_image_mode("hub")
+    # Сначала закрепляем нижнюю клавиатуру, затем inline раздела
+    await message.answer(
+        "Раздел «Изображения».",
+        reply_markup=ui.main_reply_keyboard(),
+    )
+    await message.answer(
+        ui.images_hub_text(),
+        parse_mode="HTML",
+        reply_markup=ui.images_hub_inline(),
+    )
+
+
+async def _handle_free_chat(message: Message, session: UserSession, text: str) -> None:
+    charge = await _require_quota(message, "ask")
+    if charge is None:
+        return
+    status = await message.answer("Секунду…")
+    try:
+        reply = await asyncio.to_thread(chat_reply, text)
+    except Exception as exc:
+        _refund(message, charge, "ask")
+        try:
+            await status.edit_text(_fit(f"Не удалось ответить: {exc}"))
+        except Exception:
+            await message.answer(_fit(f"Не удалось ответить: {exc}"))
+        return
+    try:
+        await status.edit_text(_fit(reply))
+    except Exception:
+        await message.answer(_fit(reply))
+
+
+async def _run_image_job(
+    message: Message,
+    session: UserSession,
+    prompt: str,
+    reference: bytes | None,
+    charge: ConsumeResult,
+    *,
+    force_new: bool = False,
+) -> None:
+    use_ref = None if force_new else reference
+    status = await message.answer("Рисую…" if not use_ref else "Правим картинку…")
+    try:
+        result = await asyncio.to_thread(
+            generate_or_edit_image,
+            prompt,
+            use_ref,
+        )
+        out = session.save_last_image(DATA_DIR, result)
+    except Exception as exc:
+        _refund(message, charge, "image")
+        try:
+            await status.edit_text(_fit(f"Не удалось сделать изображение: {exc}"))
+        except Exception:
+            await message.answer(_fit(f"Не удалось сделать изображение: {exc}"))
+        return
+    try:
+        await status.delete()
+    except Exception:
+        pass
+    if session.image_mode not in {"generate", "edit"}:
+        session.set_image_mode("generate")
+    caption = "Готово. Можно написать правку прямо сюда — или «заново» для новой картинки."
+    await message.answer_photo(
+        FSInputFile(out),
+        caption=_fit(caption),
+        reply_markup=ui.image_session_inline(),
+    )
+
+
+async def _image_text_turn(message: Message, session: UserSession, text: str) -> bool:
+    """Обработка текста в режимах generate/edit. True = обработано."""
+    mode = session.image_mode
+    if mode not in {"generate", "edit"}:
+        return False
+    low = text.lower().strip()
+    if low in {"отмена", "cancel", "стоп", "в меню", "меню"}:
+        session.clear_image_mode()
+        await message.answer(
+            "Ок, вышел из изображений.",
+            reply_markup=ui.main_reply_keyboard(),
+        )
+        return True
+    last = session.read_last_image(DATA_DIR)
+    # «заново» без описания — попросить промпт
+    if looks_like_new_image_request(text) and not looks_like_image_generate(text):
+        session.set_image_mode("generate")
+        await message.answer(
+            "Опишите новую картинку — нарисую с нуля.",
+            reply_markup=ui.image_session_inline(),
+        )
+        return True
+    if mode == "edit" and last is None:
+        await message.answer(
+            "Пришлите фото, которое нужно исправить, и напишите что изменить.",
+            reply_markup=ui.image_session_inline(),
+        )
+        return True
+    force_new = (
+        last is None
+        or looks_like_new_image_request(text)
+        or (mode == "generate" and looks_like_image_generate(text))
+    )
+    charge = await _require_quota(message, "image")
+    if charge is None:
+        return True
+    ref = None if force_new else last
+    await _run_image_job(
+        message, session, text, ref, charge, force_new=force_new
+    )
+    return True
+
+
 async def _answer_home(message: Message, name: str | None = None) -> None:
-    """Главное меню: приветствие + нижняя клавиатура, затем inline-кнопки."""
+    """Приветствие + нижняя клавиатура, затем inline «Выберите раздел»."""
     await message.answer(
         ui.welcome_text(name),
-        parse_mode="HTML",
         reply_markup=ui.main_reply_keyboard(),
     )
     await message.answer(
@@ -528,6 +678,10 @@ async def cmd_start(message: Message) -> None:
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
+    await message.answer(
+        "Справка.",
+        reply_markup=ui.main_reply_keyboard(),
+    )
     await message.answer(
         ui.help_text(),
         parse_mode="HTML",
@@ -564,13 +718,21 @@ async def cmd_clear(message: Message) -> None:
     _remember_bot_message(_user_id(message.from_user), sent)
 
 
+@router.message(Command("images"))
+async def cmd_images(message: Message) -> None:
+    session = _session_of(message.from_user)
+    if session is None:
+        return
+    await _enter_images_hub(message, session)
+
+
 @router.message(Command("card"))
 async def cmd_card(message: Message, command: CommandObject) -> None:
     session = _session_of(message.from_user)
     if session is None:
         return
     session.clear_dialog_modes(keep_card_mode=True)
-    session.card_mode = True
+    session.set_image_mode("card")
     notes = (command.args or "").strip()
     if notes:
         charge = await _require_quota(message, "card")
@@ -602,17 +764,28 @@ async def on_menu_button(message: Message) -> None:
     if text == ui.BTN_CLEAR:
         await cmd_clear(message)
         return
-    if text == ui.BTN_CARD:
-        session.clear_dialog_modes(keep_card_mode=True)
-        session.card_mode = True
-        await message.answer(
-            ui.card_prompt_text(),
-            parse_mode="HTML",
-            reply_markup=ui.card_inline(),
-        )
+    if text in {ui.BTN_IMAGES, ui.BTN_CARD}:
+        if text == ui.BTN_CARD:
+            session.clear_dialog_modes(keep_card_mode=True)
+            session.set_image_mode("card")
+            await message.answer(
+                "Карточка товара.",
+                reply_markup=ui.main_reply_keyboard(),
+            )
+            await message.answer(
+                ui.card_prompt_text(),
+                parse_mode="HTML",
+                reply_markup=ui.card_inline(),
+            )
+            return
+        await _enter_images_hub(message, session)
         return
     if text == ui.BTN_DOCS:
         session.clear_dialog_modes()
+        await message.answer(
+            "Раздел «Документы».",
+            reply_markup=ui.main_reply_keyboard(),
+        )
         await message.answer(
             ui.docs_prompt_text(),
             parse_mode="HTML",
@@ -621,6 +794,10 @@ async def on_menu_button(message: Message) -> None:
         return
     if text == ui.BTN_IP_NPD:
         session.clear_dialog_modes()
+        await message.answer(
+            f"Раздел «{ui.BTN_IP_NPD}».",
+            reply_markup=ui.main_reply_keyboard(),
+        )
         await _send_ip_npd_step(message, "why")
         return
     if text == ui.BTN_BALANCE:
@@ -673,7 +850,6 @@ async def on_menu_callback(query: CallbackQuery) -> None:
         sent = await query.bot.send_message(
             chat_id,
             ui.welcome_text(query.from_user.first_name),
-            parse_mode="HTML",
             reply_markup=ui.main_reply_keyboard(),
         )
         _remember_bot_message(query.from_user.id, sent)
@@ -691,6 +867,10 @@ async def on_menu_callback(query: CallbackQuery) -> None:
     if action == "help":
         session.clear_dialog_modes(keep_pending=True)
         await query.message.answer(
+            "Справка.",
+            reply_markup=ui.main_reply_keyboard(),
+        )
+        await query.message.answer(
             ui.help_text(),
             parse_mode="HTML",
             reply_markup=ui.help_inline(),
@@ -698,11 +878,84 @@ async def on_menu_callback(query: CallbackQuery) -> None:
         return
     if action == "ip_npd":
         session.clear_dialog_modes()
+        await query.message.answer(
+            f"Раздел «{ui.BTN_IP_NPD}».",
+            reply_markup=ui.main_reply_keyboard(),
+        )
         await _send_ip_npd_step(query.message, "why")
+        return
+    if action == "images":
+        await _enter_images_hub(query.message, session)
+        return
+    if action == "img_generate":
+        session.clear_dialog_modes()
+        session.set_image_mode("generate")
+        await query.message.answer(
+            "Генерация картинки.",
+            reply_markup=ui.main_reply_keyboard(),
+        )
+        await query.message.answer(
+            ui.image_generate_prompt_text(),
+            parse_mode="HTML",
+            reply_markup=ui.image_session_inline(),
+        )
+        return
+    if action == "img_edit":
+        session.clear_dialog_modes()
+        session.set_image_mode("edit")
+        await query.message.answer(
+            "Исправление фото.",
+            reply_markup=ui.main_reply_keyboard(),
+        )
+        await query.message.answer(
+            ui.image_edit_prompt_text(),
+            parse_mode="HTML",
+            reply_markup=ui.image_session_inline(),
+        )
+        return
+    if action in {"photo_as_card", "photo_as_edit", "photo_as_generate"}:
+        pending = _pending_photo_path(session)
+        if not pending.exists():
+            await query.message.answer(
+                "Фото уже не нашёл — пришлите ещё раз.",
+                reply_markup=ui.images_hub_inline(),
+            )
+            return
+        if action == "photo_as_card":
+            charge = await _require_quota(query.message, "card", user=query.from_user)
+            if charge is None:
+                return
+            session.set_image_mode("card")
+            await _make_card(query.message, session, "", pending, charge)
+            return
+        data = pending.read_bytes()
+        session.save_last_image(DATA_DIR, data)
+        if action == "photo_as_edit":
+            session.set_image_mode("edit")
+            await query.message.answer(
+                "Фото принял. Напишите, что изменить.",
+                reply_markup=ui.image_session_inline(),
+            )
+            return
+        session.set_image_mode("generate")
+        charge = await _require_quota(query.message, "image", user=query.from_user)
+        if charge is None:
+            return
+        await _run_image_job(
+            query.message,
+            session,
+            "Improve this photo, keep the main subject, high quality",
+            data,
+            charge,
+        )
         return
     if action == "card":
         session.clear_dialog_modes(keep_card_mode=True)
-        session.card_mode = True
+        session.set_image_mode("card")
+        await query.message.answer(
+            "Карточка товара.",
+            reply_markup=ui.main_reply_keyboard(),
+        )
         await query.message.answer(
             ui.card_prompt_text(),
             parse_mode="HTML",
@@ -711,7 +964,11 @@ async def on_menu_callback(query: CallbackQuery) -> None:
         return
     if action == "card_example":
         session.clear_dialog_modes(keep_card_mode=True)
-        session.card_mode = True
+        session.set_image_mode("card")
+        await query.message.answer(
+            "Пример для карточки.",
+            reply_markup=ui.main_reply_keyboard(),
+        )
         await query.message.answer(
             ui.card_example_text(),
             parse_mode="HTML",
@@ -753,6 +1010,10 @@ async def on_menu_callback(query: CallbackQuery) -> None:
     if action == "docs":
         session.clear_dialog_modes()
         await query.message.answer(
+            "Раздел «Документы».",
+            reply_markup=ui.main_reply_keyboard(),
+        )
+        await query.message.answer(
             ui.docs_prompt_text(),
             parse_mode="HTML",
             reply_markup=ui.docs_inline(),
@@ -762,7 +1023,7 @@ async def on_menu_callback(query: CallbackQuery) -> None:
         await _send_files_list(query.message, session)
         return
     if action == "gaps":
-        if not session.index.files:
+        if not _has_user_docs(session):
             await query.message.answer(
                 "Сначала пришлите документ.",
                 reply_markup=ui.docs_inline(),
@@ -771,7 +1032,7 @@ async def on_menu_callback(query: CallbackQuery) -> None:
         await _handle_gaps(query.message, session, user=query.from_user)
         return
     if action == "risks":
-        if not session.index.files:
+        if not _has_user_docs(session):
             await query.message.answer(
                 "Сначала пришлите договор.",
                 reply_markup=ui.docs_inline(),
@@ -780,7 +1041,7 @@ async def on_menu_callback(query: CallbackQuery) -> None:
         await _handle_risks(query.message, session, user=query.from_user)
         return
     if action == "extract":
-        if not session.index.files:
+        if not _has_user_docs(session):
             await query.message.answer(
                 "Сначала пришлите документ.",
                 reply_markup=ui.docs_inline(),
@@ -792,7 +1053,7 @@ async def on_menu_callback(query: CallbackQuery) -> None:
         await _handle_compare(query.message, session, user=query.from_user)
         return
     if action == "summary":
-        if not session.index.files:
+        if not _has_user_docs(session):
             await query.message.answer(
                 "Сначала пришлите документ.",
                 reply_markup=ui.docs_inline(),
@@ -866,14 +1127,16 @@ async def cmd_files(message: Message) -> None:
 
 
 async def _send_files_list(message: Message, session: UserSession) -> None:
-    if not session.index.files:
+    _purge_internal_docs(session)
+    docs = [f for f in session.index.files if not is_internal_workspace_file(f.name)]
+    if not docs:
         await message.answer(
             "Файлов пока нет.\nПришлите документ в чат.",
             reply_markup=ui.docs_inline(),
         )
         return
     lines = []
-    for item in session.index.files:
+    for item in docs:
         mark = " ✓" if session.active_path and item.path == session.active_path else ""
         lines.append(f"• {escape(item.name)}{mark}")
     await message.answer(
@@ -945,25 +1208,50 @@ async def on_photo(message: Message) -> None:
     caption = (message.caption or "").strip()
     card_cmd = re.match(r"^/card(?:@\w+)?(?:\s+(.*))?$", caption, flags=re.IGNORECASE | re.DOTALL)
     if card_cmd:
-        session.card_mode = True
+        session.set_image_mode("card")
         caption = (card_cmd.group(1) or "").strip()
-    if not session.card_mode and not looks_like_card(caption):
-        await message.answer(
-            "Чтобы собрать карточку, нажмите «Карточка» или /card — "
-            "затем пришлите фото, видео или описание товара."
-        )
-        return
-    charge = await _require_quota(message, "card")
-    if charge is None:
-        return
+
     dest = session.user_dir(DATA_DIR) / "product.jpg"
     try:
         await message.bot.download(message.photo[-1], destination=dest)
     except Exception as exc:
-        _refund(message, charge, "card")
         await message.answer(_fit(f"Не удалось скачать фото: {exc}"))
         return
-    await _make_card(message, session, caption, dest, charge)
+    raw = dest.read_bytes()
+
+    mode = session.image_mode
+    if mode in {"generate", "edit"}:
+        session.save_last_image(DATA_DIR, raw)
+        if caption:
+            charge = await _require_quota(message, "image")
+            if charge is None:
+                return
+            await _run_image_job(message, session, caption, raw, charge)
+            return
+        session.set_image_mode("edit")
+        await message.answer(
+            "Фото принял. Напишите, что изменить — или пришлите подпись к следующему фото.",
+            reply_markup=ui.image_session_inline(),
+        )
+        return
+
+    if mode == "card" or looks_like_card(caption):
+        if looks_like_card(caption):
+            session.set_image_mode("card")
+        charge = await _require_quota(message, "card")
+        if charge is None:
+            return
+        await _make_card(message, session, caption, dest, charge)
+        return
+
+    # Без режима — сохранить и спросить
+    pending = _pending_photo_path(session)
+    pending.write_bytes(raw)
+    session.save_last_image(DATA_DIR, raw)
+    await message.answer(
+        "Фото получил. Это карточка товара, правка или просто картинка?",
+        reply_markup=ui.image_choose_photo_inline(),
+    )
 
 
 @router.message(F.video | F.animation | F.video_note)
@@ -975,14 +1263,15 @@ async def on_video_media(message: Message) -> None:
     caption = (message.caption or "").strip()
     card_cmd = re.match(r"^/card(?:@\w+)?(?:\s+(.*))?$", caption, flags=re.IGNORECASE | re.DOTALL)
     if card_cmd:
-        session.card_mode = True
+        session.set_image_mode("card")
         caption = (card_cmd.group(1) or "").strip()
-    if not session.card_mode and not looks_like_card(caption):
+    if session.image_mode != "card" and not looks_like_card(caption):
         await message.answer(
-            "Чтобы сделать карточку из видео, нажмите «Карточка» или /card — "
-            "затем пришлите короткое видео товара."
+            "Видео пока принимаю для карточки товара. "
+            "Нажмите «Изображения» → «Карточка WB/Ozon» или /card."
         )
         return
+    session.set_image_mode("card")
 
     media = message.video or message.animation or message.video_note
     if media is None:
@@ -1042,25 +1331,44 @@ async def on_document(message: Message) -> None:
     if suffix in IMAGE_SUFFIXES:
         card_cmd = re.match(r"^/card(?:@\w+)?(?:\s+(.*))?$", caption, flags=re.IGNORECASE | re.DOTALL)
         if card_cmd:
-            session.card_mode = True
+            session.set_image_mode("card")
             caption = (card_cmd.group(1) or "").strip()
-        if not session.card_mode and not looks_like_card(caption):
-            await message.answer(
-                "Это изображение. Для карточки нажмите «Карточка», "
-                "затем пришлите фото/видео товара или описание."
-            )
-            return
-        charge = await _require_quota(message, "card")
-        if charge is None:
-            return
         dest = session.user_dir(DATA_DIR) / name
         try:
             await message.bot.download(doc, destination=dest)
         except Exception as exc:
-            _refund(message, charge, "card")
             await message.answer(_fit(f"Не удалось скачать фото: {exc}"))
             return
-        await _make_card(message, session, caption, dest, charge)
+        raw = dest.read_bytes()
+        mode = session.image_mode
+        if mode in {"generate", "edit"}:
+            session.save_last_image(DATA_DIR, raw)
+            if caption:
+                charge = await _require_quota(message, "image")
+                if charge is None:
+                    return
+                await _run_image_job(message, session, caption, raw, charge)
+                return
+            session.set_image_mode("edit")
+            await message.answer(
+                "Фото принял. Напишите, что изменить.",
+                reply_markup=ui.image_session_inline(),
+            )
+            return
+        if mode == "card" or looks_like_card(caption):
+            session.set_image_mode("card")
+            charge = await _require_quota(message, "card")
+            if charge is None:
+                return
+            await _make_card(message, session, caption, dest, charge)
+            return
+        pending = _pending_photo_path(session)
+        pending.write_bytes(raw)
+        session.save_last_image(DATA_DIR, raw)
+        await message.answer(
+            "Фото получил. Это карточка товара, правка или просто картинка?",
+            reply_markup=ui.image_choose_photo_inline(),
+        )
         return
     if suffix not in ALLOWED_SUFFIXES:
         await message.answer(
@@ -1179,15 +1487,11 @@ async def on_text(message: Message) -> None:
             looks_like_edit(text) or looks_like_fill_data(text) or detect_transform(text)
         ):
             session.clear_dialog_modes()
-            await message.answer(
-                "Привет! Могу разобрать документ, заполнить бланк или создать Word-файл.\n"
-                "Нажмите «Документы» или пришлите файл сюда.",
-                reply_markup=ui.docs_inline(),
-            )
+            await _handle_free_chat(message, session, text)
             return
         peek = classify_document_intent(
             text,
-            has_files=bool(session.index.files),
+            has_files=_has_user_docs(session),
             has_facts=bool(session.doc_task and session.doc_task.facts),
             awaiting_gap_fill=False,
         )
@@ -1207,7 +1511,7 @@ async def on_text(message: Message) -> None:
             session.last_op = ""
             session.business_draft = None
         else:
-            session.card_mode = False
+            session.clear_image_mode()
             session.pending_clarify = None
             session.flow = "idle"
             if session.business_draft and session.business_draft.kind in KIND_LABELS_RU:
@@ -1232,7 +1536,7 @@ async def on_text(message: Message) -> None:
             return
         peek = classify_document_intent(
             text,
-            has_files=bool(session.index.files),
+            has_files=_has_user_docs(session),
             has_facts=bool(session.doc_task and session.doc_task.facts),
             awaiting_gap_fill=False,
         )
@@ -1348,28 +1652,41 @@ async def on_text(message: Message) -> None:
             )
             return
 
+    # Режимы generate/edit — итерации картинки до chitchat/классификатора
+    if (
+        session.image_mode in {"generate", "edit"}
+        and session.pending is None
+        and session.flow != "awaiting_confirm"
+    ):
+        if await _image_text_turn(message, session, text):
+            return
+
     # Режим «Карточка» — до chitchat/классификатора (короткое «Стол» ≠ вопрос по файлу).
-    if session.card_mode and session.pending is None and session.flow != "awaiting_confirm":
+    if (
+        (session.card_mode or session.image_mode == "card")
+        and session.pending is None
+        and session.flow != "awaiting_confirm"
+    ):
         route = resolve_text_route(
             text,
             TextRouteContext(
                 card_mode=True,
-                has_files=bool(session.index.files),
+                has_files=_has_user_docs(session),
                 has_facts=bool(session.doc_task and session.doc_task.facts),
                 awaiting_gap_fill=session.awaiting_gap_fill,
             ),
         )
         if route.action == "cancel_card":
-            session.card_mode = False
+            session.clear_image_mode()
             await message.answer(
                 "Ок, карточку отменил.",
                 reply_markup=ui.main_reply_keyboard(),
             )
             return
         if route.action == "exit_card_menu":
-            session.card_mode = False
+            session.clear_image_mode()
             await message.answer(
-                "Ок. Могу сделать карточку, разобрать документ или создать Word.\n"
+                "Ок. Могу сделать изображение, разобрать документ или просто поболтать.\n"
                 "Нажмите нужную кнопку в меню.",
                 reply_markup=ui.main_reply_keyboard(),
             )
@@ -1381,27 +1698,60 @@ async def on_text(message: Message) -> None:
             await _make_card(message, session, text, None, charge)
             return
         if route.clear_card_mode:
-            session.card_mode = False
+            session.clear_image_mode()
 
-    # Привет / small-talk — не требуем файл (не перебиваем план правок / confirm)
+    # Хаб изображений без выбранного подрежима
     if (
-        looks_like_chitchat(text)
+        session.image_mode == "hub"
+        and session.pending is None
+        and session.flow != "awaiting_confirm"
+    ):
+        if looks_like_card(text):
+            session.set_image_mode("card")
+            charge = await _require_quota(message, "card")
+            if charge is None:
+                return
+            await _make_card(message, session, text, None, charge)
+            return
+        if looks_like_image_generate(text):
+            session.set_image_mode("generate")
+            if await _image_text_turn(message, session, text):
+                return
+        if looks_like_image_edit(text):
+            session.set_image_mode("edit")
+            if await _image_text_turn(message, session, text):
+                return
+        if looks_like_chitchat(text):
+            session.clear_image_mode()
+            await _handle_free_chat(message, session, text)
+            return
+        await message.answer(
+            ui.images_hub_text(),
+            parse_mode="HTML",
+            reply_markup=ui.images_hub_inline(),
+        )
+        return
+
+    # Привет / small-talk / «что умеешь» — дружелюбный чат (не разбор файла)
+    if (
+        (looks_like_chitchat(text) or looks_like_bot_meta(text))
         and not (
-            looks_like_edit(text) or looks_like_fill_data(text) or detect_transform(text)
+            looks_like_edit(text)
+            or looks_like_fill_data(text)
+            or detect_transform(text)
+            or looks_like_image_generate(text)
+            or looks_like_image_edit(text)
+            or looks_like_card(text)
         )
         and session.pending is None
         and session.flow != "awaiting_confirm"
     ):
-        await message.answer(
-            "Привет! Могу разобрать документ, заполнить бланк или создать Word-файл.\n"
-            "Нажмите «Документы» или пришлите файл сюда.",
-            reply_markup=ui.docs_inline(),
-        )
+        await _handle_free_chat(message, session, text)
         return
 
     # Уже есть план правок (кнопки Применить/Отмена) — подтверждение или уточнение.
     if session.pending is not None or session.flow == "awaiting_confirm":
-        session.card_mode = False
+        session.clear_image_mode()
         session.pending_clarify = None
         if low in {"отмена", "cancel", "отменить"}:
             session.clear_pending_flow()
@@ -1424,7 +1774,7 @@ async def on_text(message: Message) -> None:
         if session.pending is None:
             session.flow = "idle"
         else:
-            has_files_pending = bool(session.index.files)
+            has_files_pending = _has_user_docs(session)
             decision_pending = classify_document_intent(
                 text,
                 has_files=has_files_pending,
@@ -1450,7 +1800,7 @@ async def on_text(message: Message) -> None:
             await _handle_edit(message, session, text)
             return
 
-    has_files = bool(session.index.files)
+    has_files = _has_user_docs(session)
     has_facts = bool(session.doc_task and session.doc_task.facts)
     decision = classify_document_intent(
         text,
@@ -1481,7 +1831,7 @@ async def on_text(message: Message) -> None:
             pass
 
     if intent == "gap_fill":
-        session.card_mode = False
+        session.clear_image_mode()
         session.pending_clarify = None
         instruction = session.gap_fill_instruction(text)
         await _handle_edit(message, session, instruction, mode="fill")
@@ -1502,7 +1852,7 @@ async def on_text(message: Message) -> None:
         "official_form",
         "clarify",
     }:
-        session.card_mode = False
+        session.clear_image_mode()
         if intent != "clarify":
             session.pending_clarify = None
 
@@ -1636,11 +1986,26 @@ async def on_text(message: Message) -> None:
         await _make_card(message, session, text, None, charge)
         return
 
+    # Свободная генерация / правка по тексту вне режимов
+    if looks_like_image_generate(text):
+        session.set_image_mode("generate")
+        if await _image_text_turn(message, session, text):
+            return
+    if looks_like_image_edit(text):
+        session.set_image_mode("edit")
+        if await _image_text_turn(message, session, text):
+            return
+
+    # Без файлов — дружелюбный чат вместо тупика
+    if not has_files:
+        await _handle_free_chat(message, session, text)
+        return
+
     # Любой непонятный запрос — soft landing, не тупик
     await _soft_landing(
         message,
         session,
-        hint="Пока не отнёс фразу ни к документам, ни к карточке.",
+        hint="Пока не отнёс фразу ни к документам, ни к изображениям.",
         remember_prompt=text,
     )
 
@@ -1764,7 +2129,8 @@ async def on_docs_clarify(query: CallbackQuery) -> None:
         prompt = (pending.prompt if pending else "") or ""
         session.pending_clarify = None
         session.flow = "idle"
-        if not session.index.files:
+        session.clear_image_mode()
+        if not _has_user_docs(session):
             await query.message.answer(
                 "Сначала пришлите документ.",
                 reply_markup=ui.soft_landing_keyboard(has_files=False),
@@ -2341,7 +2707,7 @@ async def _make_card(
         await status.edit_text(_fit(f"Не удалось собрать карточку: {exc}"))
         return
     bump_card_count(dest_dir)
-    session.card_mode = False
+    session.clear_image_mode()
     try:
         await status.delete()
     except Exception:

@@ -73,6 +73,7 @@ def session_to_payload(session: UserSession) -> dict[str, Any]:
         "flow": session.flow,
         "last_op": session.last_op,
         "card_mode": bool(session.card_mode),
+        "image_mode": str(session.image_mode or ""),
         "awaiting_gap_fill": bool(session.awaiting_gap_fill),
         "pending_unitpay_sku": session.pending_unitpay_sku,
         "active_path": str(session.active_path) if session.active_path else None,
@@ -88,6 +89,14 @@ def apply_payload(session: UserSession, payload: dict[str, Any]) -> None:
     session.flow = str(payload.get("flow") or "idle")
     session.last_op = str(payload.get("last_op") or "")
     session.card_mode = bool(payload.get("card_mode"))
+    image_mode = str(payload.get("image_mode") or "").strip().lower()
+    if image_mode in {"hub", "card", "generate", "edit"}:
+        session.image_mode = image_mode
+        session.card_mode = image_mode == "card"
+    elif session.card_mode:
+        session.image_mode = "card"
+    else:
+        session.image_mode = ""
     session.awaiting_gap_fill = bool(payload.get("awaiting_gap_fill"))
     sku = payload.get("pending_unitpay_sku")
     session.pending_unitpay_sku = str(sku) if sku else None
@@ -208,7 +217,7 @@ def delete_dialog_session(user_id: int) -> None:
 
 def rebuild_index_from_disk(session: UserSession, data_root: Path) -> None:
     """Пересобрать RAG-индекс из файлов пользователя (после рестарта)."""
-    from config import ALLOWED_SUFFIXES
+    from config import ALLOWED_SUFFIXES, is_internal_workspace_file
     from docs.loaders import load_document
     from rag.pipeline import chunk_blocks
 
@@ -218,7 +227,11 @@ def rebuild_index_from_disk(session: UserSession, data_root: Path) -> None:
 
     paths: list[Path] = []
     for path in sorted(user_dir.iterdir()):
-        if path.is_file() and path.suffix.lower() in ALLOWED_SUFFIXES:
+        if (
+            path.is_file()
+            and path.suffix.lower() in ALLOWED_SUFFIXES
+            and not is_internal_workspace_file(path.name)
+        ):
             paths.append(path)
 
     active = session.active_path
